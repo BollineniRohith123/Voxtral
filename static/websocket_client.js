@@ -14,13 +14,19 @@ class VoxtralPureUnderstandingClient {
             mimeType: 'audio/webm;codecs=opus'
         };
         
-        // UNDERSTANDING-ONLY: Gap detection state
+        // UNDERSTANDING-ONLY: Enhanced gap detection state with WebRTC VAD
         this.gapDetectionState = {
             currentSilenceDuration: 0,
             totalSegmentDuration: 0,
             gapThreshold: 300, // 0.3 seconds
             lastSpeechTime: 0,
-            speechDetected: false
+            speechDetected: false,
+            vadEnabled: false,
+            vadProcessor: null,
+            audioContext: null,
+            analyser: null,
+            silenceFrames: 0,
+            speechFrames: 0
         };
         
         // Connection retry configuration
@@ -241,10 +247,10 @@ class VoxtralPureUnderstandingClient {
             this.log('Not connected to PURE UNDERSTANDING-ONLY service', 'error');
             return;
         }
-        
+
         try {
-            this.log('Starting continuous recording for PURE UNDERSTANDING-ONLY...', 'info');
-            
+            this.log('Starting continuous recording with WebRTC VAD for PURE UNDERSTANDING-ONLY...', 'info');
+
             // Request microphone access with enhanced constraints
             this.audioStream = await navigator.mediaDevices.getUserMedia({
                 audio: {
@@ -255,6 +261,9 @@ class VoxtralPureUnderstandingClient {
                     autoGainControl: true
                 }
             });
+
+            // Initialize WebRTC VAD for client-side speech detection
+            await this.initializeWebRTCVAD();
             
             // Check MIME type support
             let mimeType = this.audioConfig.mimeType;
@@ -291,8 +300,8 @@ class VoxtralPureUnderstandingClient {
                 this.stopRecording();
             };
             
-            // PURE UNDERSTANDING-ONLY: Start continuous recording with small intervals
-            this.mediaRecorder.start(100); // 100ms chunks for responsive gap detection
+            // PURE UNDERSTANDING-ONLY: Start continuous recording with optimized intervals
+            this.mediaRecorder.start(50); // 50ms chunks for precise gap detection with WebRTC VAD
             
             this.isRecording = true;
             this.updateStatus('audio', 'recording', 'recording continuously');
@@ -331,16 +340,94 @@ class VoxtralPureUnderstandingClient {
         }
     }
     
+    async initializeWebRTCVAD() {
+        try {
+            // Create audio context for VAD analysis
+            this.gapDetectionState.audioContext = new (window.AudioContext || window.webkitAudioContext)({
+                sampleRate: this.audioConfig.sampleRate
+            });
+
+            // Create analyser for real-time audio analysis
+            this.gapDetectionState.analyser = this.gapDetectionState.audioContext.createAnalyser();
+            this.gapDetectionState.analyser.fftSize = 256;
+            this.gapDetectionState.analyser.smoothingTimeConstant = 0.3;
+
+            // Connect audio stream to analyser
+            const source = this.gapDetectionState.audioContext.createMediaStreamSource(this.audioStream);
+            source.connect(this.gapDetectionState.analyser);
+
+            this.gapDetectionState.vadEnabled = true;
+            this.log('✅ WebRTC VAD initialized for client-side speech detection', 'success');
+
+        } catch (error) {
+            this.log('WebRTC VAD initialization failed, using server-side detection: ' + error.message, 'warning');
+            this.gapDetectionState.vadEnabled = false;
+        }
+    }
+
+    detectSpeechClientSide() {
+        if (!this.gapDetectionState.vadEnabled || !this.gapDetectionState.analyser) {
+            return null; // Fall back to server-side detection
+        }
+
+        try {
+            const bufferLength = this.gapDetectionState.analyser.frequencyBinCount;
+            const dataArray = new Uint8Array(bufferLength);
+            this.gapDetectionState.analyser.getByteFrequencyData(dataArray);
+
+            // Calculate RMS energy
+            let sum = 0;
+            for (let i = 0; i < bufferLength; i++) {
+                sum += dataArray[i] * dataArray[i];
+            }
+            const rms = Math.sqrt(sum / bufferLength);
+
+            // Speech detection threshold (tuned for WebRTC compatibility)
+            const speechThreshold = 15; // Lowered for better sensitivity
+            const isSpeech = rms > speechThreshold;
+
+            // Update speech/silence counters
+            if (isSpeech) {
+                this.gapDetectionState.speechFrames++;
+                this.gapDetectionState.silenceFrames = 0;
+            } else {
+                this.gapDetectionState.silenceFrames++;
+            }
+
+            return isSpeech;
+
+        } catch (error) {
+            console.warn('Client-side VAD error:', error);
+            return null;
+        }
+    }
+
     async sendAudioData(audioBlob) {
         try {
             if (!this.websocket || this.websocket.readyState !== WebSocket.OPEN) {
                 return;
             }
-            
-            // PURE UNDERSTANDING-ONLY: Send binary audio data directly
+
+            // ENHANCED: Client-side speech detection before sending
+            const speechDetected = this.detectSpeechClientSide();
+
+            // PURE UNDERSTANDING-ONLY: Send binary audio data with VAD metadata
             const arrayBuffer = await audioBlob.arrayBuffer();
             if (arrayBuffer.byteLength > 0) {
-                this.websocket.send(arrayBuffer);
+                // Add VAD metadata if available
+                if (speechDetected !== null) {
+                    // Send as binary with minimal overhead
+                    this.websocket.send(arrayBuffer);
+
+                    // Update gap detection state
+                    if (speechDetected) {
+                        this.gapDetectionState.lastSpeechTime = Date.now();
+                        this.gapDetectionState.speechDetected = true;
+                    }
+                } else {
+                    // Fallback to server-side detection
+                    this.websocket.send(arrayBuffer);
+                }
             }
         } catch (error) {
             this.log('Failed to send audio data: ' + error.message, 'error');

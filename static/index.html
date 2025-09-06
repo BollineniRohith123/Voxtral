@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>🧠 Voxtral PURE UNDERSTANDING-ONLY - Real-Time Conversational AI</title>
     <link rel="stylesheet" href="/static/style.css">
+    <link rel="stylesheet" href="/static/enhanced_style.css">
 </head>
 <body>
     <div class="container">
@@ -31,11 +32,35 @@
             </div>
             <div class="status-item">
                 <span class="label">Audio:</span>
-                <span id="audio-status" class="status">Not Recording</span>
+                <span id="audio-status" class="status">Not Active</span>
             </div>
             <div class="status-item">
-                <span class="label">Gap Detection:</span>
-                <span id="gap-status" class="status">300ms</span>
+                <span class="label">Speech:</span>
+                <span id="speech-status" class="status">Waiting</span>
+            </div>
+            <div class="status-item">
+                <span class="label">Latency:</span>
+                <span id="latency-status" class="status">--ms</span>
+            </div>
+        </div>
+
+        <!-- Enhanced Audio Visualization Panel -->
+        <div class="audio-visualization-panel">
+            <div class="audio-level-container">
+                <div class="audio-level-label">Audio Level</div>
+                <div class="audio-level-bar">
+                    <div id="audio-level-fill" class="audio-level-fill"></div>
+                </div>
+                <div id="audio-level-text" class="audio-level-text">0%</div>
+            </div>
+            <div class="speech-detection-container">
+                <div class="speech-indicator">
+                    <div id="speech-indicator-light" class="speech-light"></div>
+                    <span id="speech-indicator-text">Listening...</span>
+                </div>
+                <div class="vad-status">
+                    <span id="vad-status-text">VAD: Initializing</span>
+                </div>
             </div>
         </div>
 
@@ -54,21 +79,40 @@
                 </div>
             </div>
 
-            <div class="audio-controls">
-                <button id="connect-btn" class="btn btn-primary">Connect to Understanding Service</button>
-                <button id="record-btn" class="btn btn-secondary" disabled>Start Continuous Recording</button>
-                <button id="disconnect-btn" class="btn btn-danger" disabled>Disconnect</button>
+            <!-- Enhanced One-Click Call System -->
+            <div class="call-controls">
+                <div class="call-button-container">
+                    <button id="call-btn" class="btn btn-call">
+                        <div class="call-icon">📞</div>
+                        <div class="call-text">Start Call</div>
+                        <div class="call-status">Click to begin real-time conversation</div>
+                    </button>
+                </div>
+                <div class="permission-status" id="permission-status">
+                    <div class="permission-icon">🎤</div>
+                    <div class="permission-text">Microphone access required</div>
+                </div>
+            </div>
+
+            <!-- Advanced Controls (Collapsible) -->
+            <div class="advanced-controls">
+                <button id="advanced-toggle" class="btn btn-small">Advanced Controls</button>
+                <div id="advanced-panel" class="advanced-panel hidden">
+                    <button id="disconnect-btn" class="btn btn-danger" disabled>Force Disconnect</button>
+                    <button id="clear-session" class="btn btn-secondary">Clear Session</button>
+                    <button id="test-audio" class="btn btn-secondary">Test Audio</button>
+                </div>
             </div>
 
             <div class="instructions">
-                <h4>🎯 PURE UNDERSTANDING-ONLY Instructions:</h4>
+                <h4>🎯 One-Click Real-Time Conversation:</h4>
                 <ol>
-                    <li><strong>Connect:</strong> Click "Connect to Understanding Service"</li>
-                    <li><strong>Record:</strong> Click "Start Continuous Recording"</li>
-                    <li><strong>Speak:</strong> Talk naturally - no need to hold buttons</li>
-                    <li><strong>Pause:</strong> 0.3-second silence triggers AI response</li>
-                    <li><strong>Converse:</strong> Continue natural conversation flow</li>
-                    <li><strong>Note:</strong> Only conversational AI responses - no text transcription</li>
+                    <li><strong>Start Call:</strong> Click the "Start Call" button once</li>
+                    <li><strong>Grant Permission:</strong> Allow microphone access when prompted</li>
+                    <li><strong>Speak Naturally:</strong> Talk normally - automatic speech detection</li>
+                    <li><strong>Auto-Processing:</strong> 300ms silence triggers AI response</li>
+                    <li><strong>Real-Time Feedback:</strong> See audio levels and speech detection</li>
+                    <li><strong>Continuous Flow:</strong> Natural conversation with context memory</li>
                 </ol>
             </div>
 
@@ -79,15 +123,23 @@
         </div>
 
         <div class="performance-panel">
-            <h3>📊 Real-Time Performance</h3>
+            <h3>📊 Real-Time Performance & Latency</h3>
             <div class="metrics-grid">
                 <div class="metric-card">
-                    <div class="metric-label">Gap Threshold</div>
-                    <div id="gap-metric" class="metric-value">300ms</div>
+                    <div class="metric-label">Current Latency</div>
+                    <div id="current-latency" class="metric-value">--ms</div>
                 </div>
                 <div class="metric-card">
-                    <div class="metric-label">Last Response</div>
-                    <div id="response-metric" class="metric-value">0ms</div>
+                    <div class="metric-label">Average Latency</div>
+                    <div id="avg-latency" class="metric-value">--ms</div>
+                </div>
+                <div class="metric-card">
+                    <div class="metric-label">Audio Processing</div>
+                    <div id="audio-processing-time" class="metric-value">--ms</div>
+                </div>
+                <div class="metric-card">
+                    <div class="metric-label">Model Inference</div>
+                    <div id="model-inference-time" class="metric-value">--ms</div>
                 </div>
                 <div class="metric-card">
                     <div class="metric-label">Context Turns</div>
@@ -100,13 +152,26 @@
             </div>
         </div>
 
-        <div class="results-panel">
-            <div class="results-header">
-                <h3>🧠 Understanding Results (No Transcription)</h3>
-                <button id="clear-results" class="btn btn-small">Clear Results</button>
+        <!-- Real-time Response Display -->
+        <div class="response-panel">
+            <div class="response-header">
+                <h3>🧠 Real-Time Conversation</h3>
+                <div class="response-controls">
+                    <button id="clear-conversation" class="btn btn-small">Clear History</button>
+                    <button id="export-conversation" class="btn btn-small">Export</button>
+                </div>
             </div>
-            <div id="results-container" class="results-container">
-                <p class="no-results">No results yet. Connect and start recording for PURE UNDERSTANDING-ONLY conversational AI.</p>
+
+            <!-- Current Response (Streaming) -->
+            <div class="current-response-container">
+                <div id="current-response" class="current-response">
+                    <div class="response-status">Ready for conversation...</div>
+                </div>
+            </div>
+
+            <!-- Conversation History -->
+            <div id="conversation-history" class="conversation-history">
+                <p class="no-conversation">Start a call to begin your real-time conversation.</p>
             </div>
         </div>
 
@@ -163,14 +228,51 @@
             </div>
         </div>
 
+        <!-- Enhanced Logging Panel -->
         <div class="logs-panel">
-            <h3>📋 Connection Logs</h3>
+            <div class="logs-header">
+                <h3>📋 System Logs</h3>
+                <div class="log-controls">
+                    <select id="log-level-filter" class="log-filter">
+                        <option value="all">All Levels</option>
+                        <option value="debug">Debug</option>
+                        <option value="info">Info</option>
+                        <option value="warn">Warning</option>
+                        <option value="error">Error</option>
+                    </select>
+                    <button id="clear-logs" class="btn btn-small">Clear Logs</button>
+                    <button id="export-logs" class="btn btn-small">Export</button>
+                </div>
+            </div>
             <div id="logs-container" class="logs-container">
-                <p class="log-entry">Ready to connect to PURE UNDERSTANDING-ONLY service...</p>
+                <p class="log-entry info">System initialized - Ready for real-time conversation</p>
+            </div>
+        </div>
+
+        <!-- Session Information -->
+        <div class="session-panel">
+            <h3>🔍 Session Information</h3>
+            <div class="session-info">
+                <div class="session-item">
+                    <span class="session-label">Session ID:</span>
+                    <span id="session-id" class="session-value">--</span>
+                </div>
+                <div class="session-item">
+                    <span class="session-label">Start Time:</span>
+                    <span id="session-start" class="session-value">--</span>
+                </div>
+                <div class="session-item">
+                    <span class="session-label">Duration:</span>
+                    <span id="session-duration" class="session-value">--</span>
+                </div>
+                <div class="session-item">
+                    <span class="session-label">Total Exchanges:</span>
+                    <span id="total-exchanges" class="session-value">0</span>
+                </div>
             </div>
         </div>
     </div>
 
-    <script src="/static/websocket_client.js"></script>
+    <script src="/static/enhanced_websocket_client.js"></script>
 </body>
 </html>

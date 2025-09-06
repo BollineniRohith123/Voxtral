@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Build artifacts
+build/
+dist/
+*.egg-info/
+
+# Virtual environment
+.venv/
+venv/
+ENV/
+
+# Logs
+logs/
+*.log
+
+# Test artifacts
+.pytest_cache/
+*.wav
+
+# OS-specific
+.DS_Store

@@ -83,7 +83,7 @@ def get_gpu_info() -> Dict[str, Any]:
                     "cached_gb": round(memory_cached, 2),
                     "free_gb": round(memory_total - memory_allocated, 2)
                 },
-                "multiprocessor_count": device_props.multiprocessor_count
+                "multiprocessor_count": device_props.multi_processor_count
             }
             gpu_info["devices"].append(device_info)
     

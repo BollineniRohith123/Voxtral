@@ -42,12 +42,18 @@ class UnderstandingAudioProcessor:
         self.gap_threshold_ms = gap_threshold_ms
         self.conversation_manager = conversation_manager
         
-        # FIXED: Audio buffering for gap detection with mistral-common
+        # ENHANCED: Audio buffering with memory management
         self.audio_segments = {}  # Per-connection audio segments
         self.speech_buffers = {}  # Per-connection speech buffers
         self.silence_counters = {}  # Per-connection silence tracking
         self.last_audio_time = {}  # Per-connection timing
         self.temp_files = {}  # Track temporary files per connection
+
+        # Memory management settings
+        self.max_buffer_size_bytes = 1024 * 1024  # 1MB per connection
+        self.max_segment_duration_ms = 30000  # 30 seconds max
+        self.cleanup_interval_seconds = 60  # Cleanup every minute
+        self.last_cleanup_time = time.time()
         
         # FIXED: Perfect VAD Configuration
         self.min_speech_duration_ms = 500  # Minimum 0.5 seconds
@@ -72,6 +78,13 @@ class UnderstandingAudioProcessor:
         
         # Statistics
         self.segments_processed = 0
+
+        # FIXED: WebM chunk buffering for real-time streams
+        self.webm_buffers = {}  # Per-connection WebM chunk accumulation
+        self.chunk_timestamps = {}  # Track when chunks arrive
+        self.min_buffer_size = 8000  # Minimum 8KB for complete WebM segments
+        self.max_buffer_age = 1.5  # Maximum 1.5 seconds before forcing processing
+        self.chunks_received = {}  # Track number of chunks per connection
         self.speech_segments_detected = 0
         self.gaps_detected = 0
         self.processing_times = collections.deque(maxlen=50)
@@ -97,28 +110,36 @@ class UnderstandingAudioProcessor:
                 self.silence_counters[conn_id] = 0
                 self.last_audio_time[conn_id] = time.time()
                 self.temp_files[conn_id] = []
-            
+                # Initialize WebM buffering
+                self.webm_buffers[conn_id] = bytearray()
+                self.chunk_timestamps[conn_id] = time.time()
+                self.chunks_received[conn_id] = 0
+
             # Validate input
             if not audio_data or len(audio_data) < 100:
                 logger.debug("Insufficient audio data for understanding")
                 return None
-            
-            # COMPLETELY FIXED: Convert WebM to PCM using enhanced FFmpeg with mistral-common compatibility
-            pcm_data = await self._convert_audio_to_pcm_fixed_mistral_common(audio_data)
+
+            # NEW: Buffer small WebM chunks for reliable conversion
+            pcm_data = await self._buffer_and_convert_webm(conn_id, audio_data)
             if not pcm_data:
-                logger.debug("Failed to convert audio to PCM - skipping chunk")
+                # Return early feedback for small chunks
                 return {
                     "audio_received": True,
                     "speech_complete": False,
-                    "conversion_failed": True,
+                    "buffering": True,
+                    "chunk_size": len(audio_data),
+                    "buffer_size": len(self.webm_buffers.get(conn_id, [])),
                     "understanding_only": True,
-                    "transcription_disabled": True,
-                    "mistral_common_ready": False
+                    "transcription_disabled": True
                 }
             
-            # Add to connection's audio buffer
+            # Add to connection's audio buffer with memory management
             self.audio_segments[conn_id].extend(pcm_data)
             self.last_audio_time[conn_id] = time.time()
+
+            # Check buffer size and perform cleanup if needed
+            await self._manage_memory_usage(conn_id)
             
             # COMPLETELY FIXED: Perfect speech detection with aggressive settings
             segment_duration_ms = len(pcm_data) / 2 / self.sample_rate * 1000
@@ -195,83 +216,288 @@ class UnderstandingAudioProcessor:
             return {"error": f"FIXED processing failed: {str(e)}"}
     
     async def _convert_audio_to_pcm_fixed_mistral_common(self, audio_data: bytes) -> Optional[bytes]:
-        """COMPLETELY FIXED: Perfect WebM to PCM conversion with mistral-common compatibility"""
+        """ENHANCED: Robust WebM to PCM conversion with validation and cleanup"""
+        input_path = None
         try:
-            # Create temporary input file
+            # Validate input data
+            if not audio_data or len(audio_data) < 100:
+                logger.warning("Audio data too small for conversion")
+                return None
+
+            # Create temporary input file with proper cleanup
             with tempfile.NamedTemporaryFile(suffix='.webm', delete=False) as input_file:
                 input_file.write(audio_data)
                 input_path = input_file.name
-            
-            try:
-                # STRATEGY 1: Direct PCM output (most compatible with mistral-common)
-                cmd = [
-                    'ffmpeg', '-y', '-loglevel', 'error',  # Quiet operation
-                    '-i', input_path,  # Input file
-                    '-acodec', 'pcm_s16le',  # 16-bit PCM little-endian
-                    '-ac', '1',  # Force mono (mistral-common expects mono)
-                    '-ar', '16000',  # Force 16kHz sample rate (mistral-common standard)
-                    '-f', 's16le',  # Raw PCM format (no WAV header)
-                    '-'  # Output to stdout
-                ]
-                
-                process = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    timeout=10.0,  # 10 second timeout
-                    check=False
-                )
-                
-                if process.returncode == 0 and len(process.stdout) > 0:
-                    pcm_data = process.stdout
-                    logger.debug(f"✅ FIXED mistral-common compatible conversion: {len(audio_data)} -> {len(pcm_data)} PCM bytes")
-                    return pcm_data
-                
-                # STRATEGY 2: WAV output then extract PCM for mistral-common
-                cmd = [
-                    'ffmpeg', '-y', '-loglevel', 'error',
-                    '-i', input_path,
-                    '-acodec', 'pcm_s16le',
-                    '-ac', '1',
-                    '-ar', '16000',
-                    '-f', 'wav',
-                    '-'
-                ]
-                
-                process = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    timeout=10.0,
-                    check=False
-                )
-                
-                if process.returncode == 0 and len(process.stdout) > 44:
-                    wav_data = process.stdout
-                    if len(wav_data) > 44 and wav_data[:4] == b'RIFF':
-                        pcm_data = wav_data[44:]  # Skip WAV header for mistral-common
-                        logger.debug(f"✅ FIXED Strategy 2 mistral-common: {len(audio_data)} -> {len(pcm_data)} PCM bytes")
-                        return pcm_data
-                
-                # Log conversion failure
-                stderr_msg = process.stderr.decode('utf-8', errors='ignore')[:200] if process.stderr else "No error"
-                logger.debug(f"FFmpeg conversion failed for mistral-common: {stderr_msg}")
-                return None
-                    
-            except subprocess.TimeoutExpired:
-                logger.debug("FFmpeg conversion timed out for mistral-common")
-                return None
-            except Exception as e:
-                logger.debug(f"FFmpeg subprocess error for mistral-common: {e}")
-                return None
-            finally:
-                # Clean up input file
+
+            # STRATEGY 1: Direct PCM output with enhanced error handling
+            pcm_data = await self._ffmpeg_convert_strategy_1(input_path, audio_data)
+            if pcm_data:
+                return pcm_data
+
+            # STRATEGY 2: WAV intermediate with validation
+            pcm_data = await self._ffmpeg_convert_strategy_2(input_path, audio_data)
+            if pcm_data:
+                return pcm_data
+
+            # STRATEGY 3: Alternative codec fallback
+            pcm_data = await self._ffmpeg_convert_strategy_3(input_path, audio_data)
+            if pcm_data:
+                return pcm_data
+
+            logger.error(f"All conversion strategies failed for {len(audio_data)} bytes")
+            return None
+
+        except Exception as e:
+            logger.error(f"Audio conversion error: {e}")
+            return None
+        finally:
+            # Ensure cleanup of temporary file
+            if input_path and os.path.exists(input_path):
                 try:
                     os.unlink(input_path)
+                except Exception as cleanup_error:
+                    logger.warning(f"Failed to cleanup temp file {input_path}: {cleanup_error}")
+
+    async def _buffer_and_convert_webm(self, conn_id: str, audio_data: bytes) -> Optional[bytes]:
+        """NEW: Buffer small WebM chunks and convert when we have enough data"""
+        try:
+            # Add chunk to buffer
+            self.webm_buffers[conn_id].extend(audio_data)
+            self.chunks_received[conn_id] += 1
+            current_time = time.time()
+
+            buffer_size = len(self.webm_buffers[conn_id])
+            time_since_first_chunk = current_time - self.chunk_timestamps[conn_id]
+
+            logger.debug(f"Buffering WebM chunk: {len(audio_data)} bytes, total buffer: {buffer_size} bytes, chunks: {self.chunks_received[conn_id]}")
+
+            # COMPLETELY FIXED: Only process when we have substantial complete WebM data
+            should_process = (
+                buffer_size >= 10000 or  # Wait for 10KB+ for complete WebM segments
+                time_since_first_chunk >= 2.0 or  # Process after 2 seconds max
+                self.chunks_received[conn_id] >= 20  # Process after many chunks
+            )
+
+            if not should_process:
+                # Not ready to process yet
+                return None
+
+            # Process the accumulated buffer
+            logger.info(f"Processing WebM buffer: {buffer_size} bytes from {self.chunks_received[conn_id]} chunks over {time_since_first_chunk:.2f}s")
+
+            # Convert the accumulated WebM data
+            buffer_data = bytes(self.webm_buffers[conn_id])
+            pcm_data = await self._convert_audio_to_pcm_fixed_mistral_common(buffer_data)
+
+            if pcm_data:
+                logger.info(f"✅ Buffer conversion successful: {buffer_size} WebM bytes -> {len(pcm_data)} PCM bytes")
+                # Reset buffer for next accumulation
+                self.webm_buffers[conn_id] = bytearray()
+                self.chunk_timestamps[conn_id] = current_time
+                self.chunks_received[conn_id] = 0
+                return pcm_data
+            else:
+                logger.warning(f"❌ Buffer conversion failed for {buffer_size} bytes - RESETTING BUFFER")
+                # COMPLETELY FIXED: Always reset buffer on conversion failure
+                self.webm_buffers[conn_id] = bytearray()
+                self.chunk_timestamps[conn_id] = current_time
+                self.chunks_received[conn_id] = 0
+                return None
+
+        except Exception as e:
+            logger.error(f"WebM buffering error: {e}")
+            # Reset buffer on error
+            self.webm_buffers[conn_id] = bytearray()
+            self.chunk_timestamps[conn_id] = time.time()
+            self.chunks_received[conn_id] = 0
+            return None
+
+    async def _ffmpeg_convert_strategy_1(self, input_path: str, original_data: bytes) -> Optional[bytes]:
+        """Strategy 1: Enhanced direct PCM output with auto sample rate detection"""
+        try:
+            # First, probe the audio to detect sample rate
+            probe_cmd = [
+                'ffprobe', '-v', 'quiet', '-print_format', 'json', '-show_streams', input_path
+            ]
+
+            probe_result = subprocess.run(probe_cmd, capture_output=True, timeout=3.0)
+            detected_sample_rate = 16000  # Default fallback
+
+            if probe_result.returncode == 0:
+                try:
+                    import json
+                    probe_data = json.loads(probe_result.stdout.decode())
+                    if 'streams' in probe_data and len(probe_data['streams']) > 0:
+                        detected_sample_rate = int(probe_data['streams'][0].get('sample_rate', 16000))
+                        logger.debug(f"Detected sample rate: {detected_sample_rate}Hz")
                 except:
                     pass
-                    
+
+            # Convert with proper resampling
+            cmd = [
+                'ffmpeg', '-y', '-loglevel', 'error',
+                '-i', input_path,
+                '-acodec', 'pcm_s16le',  # 16-bit PCM little-endian
+                '-ac', '1',  # Force mono
+                '-ar', '16000',  # Always output 16kHz for model compatibility
+                '-f', 's16le',  # Raw PCM format
+                '-'  # Output to stdout
+            ]
+
+            process = subprocess.run(
+                cmd,
+                capture_output=True,
+                timeout=8.0,  # Increased timeout for resampling
+                check=False
+            )
+
+            if process.returncode == 0 and len(process.stdout) > 0:
+                pcm_data = process.stdout
+                # Validate PCM data quality
+                if self._validate_pcm_data(pcm_data):
+                    logger.debug(f"✅ Strategy 1 success: {len(original_data)} WebM ({detected_sample_rate}Hz) -> {len(pcm_data)} PCM bytes (16kHz)")
+                    return pcm_data
+                else:
+                    logger.debug(f"Strategy 1: PCM validation failed")
+
+        except subprocess.TimeoutExpired:
+            logger.warning("Strategy 1 timeout - audio chunk too complex")
         except Exception as e:
-            logger.debug(f"Audio conversion setup error for mistral-common: {e}")
-            return None
+            logger.debug(f"Strategy 1 failed: {e}")
+
+        return None
+                
+    async def _ffmpeg_convert_strategy_2(self, input_path: str, original_data: bytes) -> Optional[bytes]:
+        """Strategy 2: Enhanced WAV intermediate with flexible input handling"""
+        try:
+            # More aggressive conversion with input format detection
+            cmd = [
+                'ffmpeg', '-y', '-loglevel', 'error',
+                '-fflags', '+genpts',  # Generate presentation timestamps
+                '-i', input_path,
+                '-acodec', 'pcm_s16le',
+                '-ac', '1',
+                '-ar', '16000',
+                '-af', 'aresample=16000',  # Force resampling filter
+                '-f', 'wav',
+                '-'
+            ]
+
+            process = subprocess.run(
+                cmd,
+                capture_output=True,
+                timeout=8.0,
+                check=False
+            )
+
+            if process.returncode == 0 and len(process.stdout) > 44:
+                wav_data = process.stdout
+                if len(wav_data) > 44 and wav_data[:4] == b'RIFF':
+                    pcm_data = wav_data[44:]  # Skip WAV header
+                    if self._validate_pcm_data(pcm_data):
+                        logger.debug(f"✅ Strategy 2 success: {len(original_data)} WebM -> {len(pcm_data)} PCM bytes")
+                        return pcm_data
+                    else:
+                        logger.debug(f"Strategy 2: PCM validation failed")
+                else:
+                    logger.debug(f"Strategy 2: Invalid WAV header")
+
+        except subprocess.TimeoutExpired:
+            logger.warning("Strategy 2 timeout")
+        except Exception as e:
+            logger.debug(f"Strategy 2 failed: {e}")
+
+        return None
+
+    async def _ffmpeg_convert_strategy_3(self, input_path: str, original_data: bytes) -> Optional[bytes]:
+        """Strategy 3: Robust WebM/Opus handling with error recovery"""
+        try:
+            # Strategy 3a: Force WebM container with Opus codec
+            cmd = [
+                'ffmpeg', '-y', '-loglevel', 'error',
+                '-f', 'webm',  # Force WebM container format
+                '-i', input_path,
+                '-c:a', 'libopus',  # Explicit opus decoder
+                '-acodec', 'pcm_s16le',
+                '-ac', '1',
+                '-ar', '16000',
+                '-af', 'aresample=16000:async=1',  # Async resampling
+                '-f', 's16le',
+                '-'
+            ]
+
+            process = subprocess.run(
+                cmd,
+                capture_output=True,
+                timeout=8.0,
+                check=False
+            )
+
+            if process.returncode == 0 and len(process.stdout) > 0:
+                pcm_data = process.stdout
+                if self._validate_pcm_data(pcm_data):
+                    logger.debug(f"✅ Strategy 3a success: {len(original_data)} WebM/Opus -> {len(pcm_data)} PCM bytes")
+                    return pcm_data
+
+            # Strategy 3b: Fallback with more permissive settings
+            cmd = [
+                'ffmpeg', '-y', '-loglevel', 'error',
+                '-err_detect', 'ignore_err',  # Ignore errors in stream
+                '-i', input_path,
+                '-acodec', 'pcm_s16le',
+                '-ac', '1',
+                '-ar', '16000',
+                '-f', 's16le',
+                '-'
+            ]
+
+            process = subprocess.run(
+                cmd,
+                capture_output=True,
+                timeout=8.0,
+                check=False
+            )
+
+            if process.returncode == 0 and len(process.stdout) > 0:
+                pcm_data = process.stdout
+                if self._validate_pcm_data(pcm_data):
+                    logger.debug(f"✅ Strategy 3b success: {len(original_data)} -> {len(pcm_data)} PCM bytes")
+                    return pcm_data
+
+        except subprocess.TimeoutExpired:
+            logger.warning("Strategy 3 timeout")
+        except Exception as e:
+            logger.debug(f"Strategy 3 failed: {e}")
+
+        return None
+
+    def _validate_pcm_data(self, pcm_data: bytes) -> bool:
+        """Validate PCM data quality and format"""
+        try:
+            if not pcm_data or len(pcm_data) < 320:  # At least 10ms at 16kHz
+                return False
+
+            # Check if data length is valid for 16-bit samples
+            if len(pcm_data) % 2 != 0:
+                return False
+
+            # Convert to numpy array for analysis
+            audio_array = np.frombuffer(pcm_data, dtype=np.int16)
+
+            # Check for reasonable audio range
+            max_val = np.max(np.abs(audio_array))
+            if max_val == 0:  # Silent audio
+                return False
+
+            # Check for clipping (too loud)
+            if max_val >= 32767:  # Close to int16 max
+                logger.warning("Audio may be clipped")
+
+            return True
+
+        except Exception as e:
+            logger.debug(f"PCM validation error: {e}")
+            return False
     
     def _detect_speech_fixed(self, pcm_data: bytes) -> bool:
         """COMPLETELY FIXED: Perfect speech detection compatible with mistral-common"""
@@ -436,13 +662,18 @@ class UnderstandingAudioProcessor:
     def cleanup_connection(self, websocket):
         """Cleanup connection data when WebSocket disconnects"""
         conn_id = id(websocket)
-        
+
         # Clean up all connection data
         self.audio_segments.pop(conn_id, None)
         self.speech_buffers.pop(conn_id, None)
         self.silence_counters.pop(conn_id, None)
         self.last_audio_time.pop(conn_id, None)
-        
+
+        # Clean up WebM buffering data
+        self.webm_buffers.pop(conn_id, None)
+        self.chunk_timestamps.pop(conn_id, None)
+        self.chunks_received.pop(conn_id, None)
+
         # Clean up temporary files
         if conn_id in self.temp_files:
             for temp_file in self.temp_files[conn_id]:
@@ -452,8 +683,8 @@ class UnderstandingAudioProcessor:
                 except:
                     pass
             self.temp_files.pop(conn_id, None)
-        
-        logger.info(f"🧹 FIXED audio cleanup for mistral-common connection: {conn_id}")
+
+        logger.info(f"🧹 ENHANCED audio cleanup for connection: {conn_id}")
     
     def get_stats(self) -> Dict[str, Any]:
         """Get processing statistics"""
@@ -528,6 +759,68 @@ class UnderstandingAudioProcessor:
             logger.error(f"Executor shutdown error: {e}")
         
         logger.info("✅ FIXED audio processor fully cleaned up with mistral-common")
+
+    async def _manage_memory_usage(self, conn_id: str):
+        """Enhanced memory management with automatic cleanup"""
+        try:
+            # Check buffer size
+            if conn_id in self.audio_segments:
+                buffer_size = len(self.audio_segments[conn_id])
+
+                # If buffer is too large, trim oldest data
+                if buffer_size > self.max_buffer_size_bytes:
+                    # Keep only the last 50% of the buffer
+                    trim_size = buffer_size // 2
+                    self.audio_segments[conn_id] = self.audio_segments[conn_id][trim_size:]
+                    logger.warning(f"Trimmed audio buffer for {conn_id}: {buffer_size} -> {len(self.audio_segments[conn_id])} bytes")
+
+            # Periodic cleanup of all connections
+            current_time = time.time()
+            if current_time - self.last_cleanup_time > self.cleanup_interval_seconds:
+                await self._cleanup_stale_connections()
+                self.last_cleanup_time = current_time
+
+        except Exception as e:
+            logger.error(f"Memory management error: {e}")
+
+    async def _cleanup_stale_connections(self):
+        """Clean up stale connections and free memory"""
+        try:
+            current_time = time.time()
+            stale_connections = []
+
+            # Find connections that haven't been active recently
+            for conn_id, last_time in self.last_audio_time.items():
+                if current_time - last_time > 300:  # 5 minutes of inactivity
+                    stale_connections.append(conn_id)
+
+            # Clean up stale connections
+            for conn_id in stale_connections:
+                self._reset_connection_buffers(conn_id)
+                logger.info(f"Cleaned up stale connection: {conn_id}")
+
+            if stale_connections:
+                logger.info(f"Cleaned up {len(stale_connections)} stale connections")
+
+        except Exception as e:
+            logger.error(f"Stale connection cleanup error: {e}")
+
+    def get_memory_stats(self) -> Dict[str, Any]:
+        """Get current memory usage statistics"""
+        try:
+            total_buffer_size = sum(len(buffer) for buffer in self.audio_segments.values())
+            active_connections = len(self.audio_segments)
+
+            return {
+                "total_buffer_size_bytes": total_buffer_size,
+                "total_buffer_size_mb": round(total_buffer_size / (1024 * 1024), 2),
+                "active_connections": active_connections,
+                "max_buffer_size_mb": round(self.max_buffer_size_bytes / (1024 * 1024), 2),
+                "memory_usage_percent": round((total_buffer_size / (self.max_buffer_size_bytes * max(1, active_connections))) * 100, 1)
+            }
+        except Exception as e:
+            logger.error(f"Memory stats error: {e}")
+            return {"error": str(e)}
 
 # Backward compatibility alias
 AudioProcessor = UnderstandingAudioProcessor

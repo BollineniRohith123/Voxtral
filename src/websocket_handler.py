@@ -40,9 +40,9 @@ class WebSocketManager:
             
             logger.info(f"WebSocket connected: UNDERSTANDING-ONLY (Total: {len(self.active_connections)})")
             
-            # Send welcome message
+            # Send welcome message with correct type for frontend
             await websocket.send_json({
-                "type": "connection",
+                "type": "connection_established",  # Frontend expects this type
                 "status": "connected",
                 "connection_type": "understand",
                 "mode": "PURE UNDERSTANDING-ONLY",

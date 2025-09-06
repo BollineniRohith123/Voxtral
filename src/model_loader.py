@@ -13,11 +13,12 @@ import base64
 # CRITICAL: Import mistral-common for proper Voxtral audio handling
 from mistral_common.audio import Audio
 from mistral_common.protocol.instruct.messages import (
-    UserMessage, 
+    UserMessage,
     AssistantMessage,
     ContentChunk,
     TextChunk,
-    AudioChunk
+    AudioChunk,
+    RawAudio
 )
 
 from transformers import VoxtralForConditionalGeneration, AutoProcessor
@@ -65,6 +66,11 @@ class VoxtralUnderstandingManager:
         self.target_response_ms = 200  # Sub-200ms target
         self.optimize_for_speed = True
         
+        # Performance tracking for dynamic optimization
+        self.response_times = []
+        self.token_counts = []
+        self.max_response_history = 10
+
         logger.info(f"COMPLETELY FIXED VoxtralUnderstandingManager initialized with mistral-common support")
     
     async def load_model(self) -> None:
@@ -157,7 +163,42 @@ class VoxtralUnderstandingManager:
         except Exception as e:
             logger.error(f"Failed to create mistral-common Audio object: {e}")
             return None
-    
+
+    def _calculate_optimal_tokens(self, start_time: float) -> int:
+        """Calculate optimal token count based on target response time and history"""
+        elapsed_ms = (time.time() - start_time) * 1000
+        remaining_ms = max(50, self.target_response_ms - elapsed_ms)  # At least 50ms for generation
+
+        # Base token count
+        base_tokens = 60  # Conservative base for sub-200ms
+
+        # Adjust based on remaining time
+        if remaining_ms < 100:
+            return min(40, base_tokens)  # Very aggressive for tight timing
+        elif remaining_ms < 150:
+            return min(60, base_tokens)  # Moderate reduction
+        else:
+            return min(80, base_tokens)  # Allow slightly more tokens
+
+    def _update_performance_history(self, response_time_ms: float, token_count: int):
+        """Update performance history for adaptive optimization"""
+        self.response_times.append(response_time_ms)
+        self.token_counts.append(token_count)
+
+        # Keep only recent history
+        if len(self.response_times) > self.max_response_history:
+            self.response_times.pop(0)
+            self.token_counts.pop(0)
+
+    def _generate_fallback_response(self, processing_time_ms: float) -> str:
+        """Generate contextual fallback response based on processing time"""
+        if processing_time_ms < 100:
+            return "I heard you speaking. Could you please repeat that a bit more clearly?"
+        elif processing_time_ms < 200:
+            return "I'm processing your audio. Could you try speaking a bit longer?"
+        else:
+            return "I can hear audio input, but I'm having trouble understanding. Please try speaking more clearly."
+
     async def understand_audio(self, message: Dict[str, Any]) -> Dict[str, Any]:
         """COMPLETELY FIXED: Understanding response using proper mistral-common API"""
         if not self.is_loaded:
@@ -183,18 +224,33 @@ class VoxtralUnderstandingManager:
                     return {"error": "Invalid base64 audio data"}
             
             logger.info(f"🧠 FIXED processing with mistral-common: {len(audio_data)} bytes")
-            
-            # CRITICAL: Convert bytes to mistral-common Audio object
-            audio = self._bytes_to_audio(audio_data)
-            if not audio:
-                return {"error": "Failed to create Audio object"}
-            
-            # CRITICAL: Create proper conversation format for Voxtral
+
+            # CRITICAL: Create proper OpenAI-style conversation format for Voxtral
+            # Convert raw audio bytes to proper WAV file
+            import tempfile
+            import numpy as np
+
+            # Convert bytes to numpy array (assuming 16-bit PCM)
+            audio_array = np.frombuffer(audio_data, dtype=np.int16).astype(np.float32) / 32768.0
+
+            # Save as proper WAV file
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as temp_file:
+                temp_audio_path = temp_file.name
+
+            # Write WAV file using soundfile
+            sf.write(temp_audio_path, audio_array, 16000)
+
             conversation = [
-                UserMessage(content=[
-                    AudioChunk(audio=audio),
-                    TextChunk(text=text_query)
-                ])
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "audio",
+                            "path": temp_audio_path,
+                        },
+                        {"type": "text", "text": text_query},
+                    ],
+                }
             ]
             
             logger.info("✅ Created proper mistral-common conversation format")
@@ -202,7 +258,6 @@ class VoxtralUnderstandingManager:
             # CRITICAL: Use apply_chat_template for multi-modal input
             inputs = self.processor.apply_chat_template(
                 conversation,
-                add_generation_prompt=True,
                 return_tensors="pt"
             )
             
@@ -213,19 +268,29 @@ class VoxtralUnderstandingManager:
                 inputs = {k: v.to(self.device, dtype=self.torch_dtype) if hasattr(v, 'to') else v 
                          for k, v in inputs.items()}
             
-            # Generate response with optimization
+            # Generate response with dynamic optimization for sub-200ms target
             generation_start = time.time()
+
+            # Dynamic token adjustment based on target response time
+            max_tokens = self._calculate_optimal_tokens(start_time)
+
             with torch.no_grad():
                 outputs = self.model.generate(
                     **inputs,
-                    max_new_tokens=120,
-                    temperature=0.2,
-                    top_p=0.8,
+                    max_new_tokens=max_tokens,
+                    temperature=0.15,  # Lower for faster, more focused responses
+                    top_p=0.85,  # Slightly more focused
                     do_sample=True,
-                    repetition_penalty=1.05,
+                    repetition_penalty=1.02,  # Reduced to avoid slowdown
                     use_cache=True,
                     pad_token_id=self.processor.tokenizer.pad_token_id,
-                    eos_token_id=self.processor.tokenizer.eos_token_id
+                    eos_token_id=self.processor.tokenizer.eos_token_id,
+                    # Early stopping for speed
+                    early_stopping=True,
+                    num_beams=1,  # Greedy decoding for speed
+                    # Streaming optimization
+                    output_scores=False,
+                    return_dict_in_generate=False
                 )
             
             generation_time = time.time() - generation_start
@@ -241,31 +306,38 @@ class VoxtralUnderstandingManager:
             # Extract new tokens only
             new_tokens = outputs[0][input_length:]
             response = self.processor.tokenizer.decode(
-                new_tokens, 
+                new_tokens,
                 skip_special_tokens=True
             ).strip()
-            
+
             total_time = time.time() - start_time
-            
-            logger.info(f"🧠 FIXED Generated response with mistral-common in {generation_time*1000:.0f}ms: '{response[:50]}...'")
-            
-            # Validate response
+            token_count = len(new_tokens)
+
+            # Update performance history for adaptive optimization
+            self._update_performance_history(total_time * 1000, token_count)
+
+            logger.info(f"🧠 OPTIMIZED response in {generation_time*1000:.0f}ms ({token_count} tokens): '{response[:50]}...'")
+
+            # Validate response with enhanced fallback
             if not response or len(response.strip()) < 3:
                 logger.warning("Empty or very short understanding response generated")
+                fallback_response = self._generate_fallback_response(total_time * 1000)
                 return {
-                    "response": "I can hear audio input, but I'm having trouble generating a detailed response. Could you try speaking a bit longer or more clearly?",
+                    "response": fallback_response,
                     "transcribed_text": "[Audio processed for understanding with mistral-common]",
                     "processing_time_ms": total_time * 1000,
                     "language": self.default_language,
                     "fallback_used": True,
                     "understanding_only": True,
-                    "mistral_common_used": True
+                    "mistral_common_used": True,
+                    "token_count": token_count,
+                    "optimization_applied": True
                 }
             
             # Extract any transcribed content from response
             transcribed_text = "[Audio understood and processed with mistral-common]"
             
-            # Final result
+            # Final result with enhanced metrics
             result = {
                 "response": response,
                 "transcribed_text": transcribed_text,
@@ -277,16 +349,27 @@ class VoxtralUnderstandingManager:
                 "transcription_disabled": True,
                 "mistral_common_integrated": True,
                 "optimize_for_speed": True,
-                "model_api_fixed": True
+                "model_api_fixed": True,
+                "token_count": token_count,
+                "tokens_per_second": token_count / generation_time if generation_time > 0 else 0,
+                "optimization_applied": True,
+                "performance_target_met": total_time * 1000 < self.target_response_ms
             }
             
             logger.info(f"✅ FIXED UNDERSTANDING complete with mistral-common: {total_time*1000:.0f}ms total ({'✅' if total_time*1000 < 200 else '⚠️'} sub-200ms)")
             
             return result
-            
+
         except Exception as e:
             logger.error(f"FIXED processing error with mistral-common: {e}", exc_info=True)
             return {"error": f"Processing failed with mistral-common: {str(e)}"}
+        finally:
+            # Clean up temporary audio file
+            try:
+                if 'temp_audio_path' in locals():
+                    os.unlink(temp_audio_path)
+            except:
+                pass
     
     async def generate_understanding_response(
         self, 
